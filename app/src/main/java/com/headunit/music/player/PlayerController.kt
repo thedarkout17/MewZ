@@ -175,6 +175,15 @@ class PlayerController private constructor(context: Context) {
     /** One fresh-link retry per song (links expire after a few hours). */
     private var retriedVideoId: String? = null
 
+    /** How long the song really is (ms), from YouTube, to check the audio file's own length against. */
+    private var expectedMs: Long? = null
+    /**
+     * Set when the audio file says it's far longer than the song really is. Some of
+     * YouTube's files do: a 2-minute song claims 4 minutes, and after the music ends
+     * ExoPlayer plays 2 minutes of nothing. The song is treated as finished here (ms).
+     */
+    private var realEndMs: Long? = null
+
     // Load timing for the log: tap → audio link found → first sound. Filter Logcat by "MuZ".
     private var tapAt = 0L
     private var linkMs = 0L
@@ -282,6 +291,10 @@ class PlayerController private constructor(context: Context) {
             if (needsLoad()) loadAndPlay() else super.play()
         }
 
+        // The song's real length for the car's display, when the file claims more (see realEndMs).
+        override fun getDuration(): Long = fixedDurationMs() ?: super.getDuration()
+        override fun getContentDuration(): Long = fixedDurationMs() ?: super.getContentDuration()
+
         override fun seekToNext() { this@PlayerController.next() }
         override fun seekToNextMediaItem() { this@PlayerController.next() }
         override fun seekToPrevious() { this@PlayerController.previous() }
@@ -289,6 +302,8 @@ class PlayerController private constructor(context: Context) {
         override fun hasNextMediaItem(): Boolean = this@PlayerController.hasNext
         override fun hasPreviousMediaItem(): Boolean = this@PlayerController.current != null
     }
+
+    private fun fixedDurationMs(): Long? = if (realEndMs != null) expectedMs else null
 
     /** There's a song, but ExoPlayer doesn't have it loaded (restored from last time, or it failed). */
     private fun needsLoad(): Boolean = current != null && (restoredAtMs != null || exo.mediaItemCount == 0)
@@ -306,7 +321,9 @@ class PlayerController private constructor(context: Context) {
         scope.launch {
             while (isActive) {
                 if (exo.isPlaying) {
-                    positionSeconds = exo.currentPosition / 1000f
+                    val at = exo.currentPosition
+                    positionSeconds = (at / 1000f).coerceAtMost(durationSeconds.takeIf { it > 0f } ?: Float.MAX_VALUE)
+                    realEndMs?.let { end -> if (at >= end) reachedRealEnd() }
                     playedMs += POLL_MS
                     sinceSaveMs += POLL_MS
                     if (sinceSaveMs >= SAVE_EVERY_MS) saveState()
@@ -611,6 +628,17 @@ class PlayerController private constructor(context: Context) {
         }.onFailure { Log.w(TAG, "Couldn't restore last song: ${it.message}") }
     }
 
+    /** The music has ended in a file that claims to be longer (see [realEndMs]): loop or move on. */
+    private fun reachedRealEnd() {
+        if (loopSong) {
+            exo.seekTo(0)
+            return
+        }
+        exo.pause() // not the silence while the next song loads
+        positionSeconds = durationSeconds
+        next()
+    }
+
     fun release() {
         saveState()
         preloadWriter?.cancel()
@@ -637,6 +665,8 @@ class PlayerController private constructor(context: Context) {
         }
         positionSeconds = resumeAtMs / 1000f
         durationSeconds = (track.durationSeconds ?: 0).toFloat()
+        expectedMs = track.durationSeconds?.takeIf { it > 0 }?.let { it * 1000L }
+        realEndMs = null
         isBuffering = true
         exo.stop()
         tapAt = SystemClock.elapsedRealtime()
@@ -658,6 +688,12 @@ class PlayerController private constructor(context: Context) {
                 val url = AudioStreams.urlFor(track.videoId)
                 linkMs = SystemClock.elapsedRealtime() - tapAt
                 if (current?.videoId != track.videoId) return@launch // moved on meanwhile
+                // The link says the audio's length to the millisecond; use it unless it's longer
+                // than the video (rounded down to whole seconds, so allow up to 1 s more).
+                DUR.find(url)?.groupValues?.get(1)?.toDoubleOrNull()?.takeIf { it > 0 }?.let { dur ->
+                    val fromLink = (dur * 1000).toLong()
+                    expectedMs = expectedMs?.let { minOf(fromLink, it + 1_000) } ?: fromLink
+                }
                 exo.setMediaItem(mediaItem(track, url, cacheKey(track.videoId, url)), resumeAtMs)
                 exo.prepare()
                 exo.play()
@@ -854,7 +890,17 @@ class PlayerController private constructor(context: Context) {
             isBuffering = state == Player.STATE_BUFFERING
             if (state == Player.STATE_READY) {
                 val d = exo.duration
-                if (d != C.TIME_UNSET && d > 0) durationSeconds = d / 1000f
+                val expected = expectedMs
+                if (expected != null && d != C.TIME_UNSET && d > expected + LENGTH_SLACK_MS && d > expected * 1.15) {
+                    // The file claims to be much longer than the song (silence after the music):
+                    // show the real length and move on when the music ends.
+                    Log.w(TAG, "\"${current?.title}\": file says ${d / 1000} s, song is ${expected / 1000} s")
+                    realEndMs = expected + END_GRACE_MS
+                    durationSeconds = expected / 1000f
+                } else if (d != C.TIME_UNSET && d > 0) {
+                    realEndMs = null
+                    durationSeconds = d / 1000f
+                }
             }
             if (state == Player.STATE_ENDED) {
                 // (Loop-this-song is handled by ExoPlayer's repeat mode, so ENDED means move on.)
@@ -888,6 +934,10 @@ class PlayerController private constructor(context: Context) {
 private const val TAG = "MuZ"
 
 private const val POLL_MS = 250L
+/** A file is only taken to be wrong about its length if it claims at least this much more. */
+private const val LENGTH_SLACK_MS = 10_000L
+/** Played on this long past the song's real length, in case its last notes run a little over. */
+private const val END_GRACE_MS = 1_000L
 /** Already-played audio kept in memory for instant rewinds: about 5 MB at 128 kbps. */
 private const val BACK_BUFFER_MS = 5 * 60_000
 /** While playing, save where we are this often (so a sudden power-off loses little). */
