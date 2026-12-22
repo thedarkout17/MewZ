@@ -29,6 +29,9 @@ import kotlin.math.min
 
 actual fun createAudioEngine(): AudioEngine = AvAudioEngine()
 
+/** The audio's length in seconds, as YouTube writes it into the stream link. */
+private val DUR = Regex("[?&]dur=([\\d.]+)")
+
 /**
  * AVQueuePlayer-based engine. The song playing and (when known) the next one
  * are both in the queue player, so the next one buffers ahead and starts the
@@ -110,7 +113,23 @@ private class AvAudioEngine : AudioEngine {
         return AVPlayerItem.playerItemWithAsset(asset).apply {
             // Buffer up to 5 minutes ahead (most of a song), so it plays on through dead zones.
             preferredForwardBufferDuration = 300.0
+            // YouTube's audio files can tell AVPlayer they're twice as long as they are (a
+            // 2-minute song shows 4:00, then plays 2 minutes of nothing). End the song at its
+            // real length instead: AVPlayer then moves on to the next one by itself.
+            realLengthSeconds(item)?.let { forwardPlaybackEndTime = CMTimeMakeWithSeconds(it, 600) }
         }
+    }
+
+    /**
+     * How long the song really is: the stream link's dur= (the audio's own length, to the
+     * millisecond), but never more than the video's length (whole seconds, so + 1.5 s).
+     * A quarter-second extra so the last note is never clipped. Null if neither is known.
+     */
+    private fun realLengthSeconds(item: EngineItem): Double? {
+        val fromLink = DUR.find(item.url)?.groupValues?.get(1)?.toDoubleOrNull()?.takeIf { it > 0.0 }
+        val fromVideo = item.durationHintSeconds.toDouble().takeIf { it > 0.0 }?.plus(1.5)
+        val length = listOfNotNull(fromLink, fromVideo).minOrNull() ?: return null
+        return length + 0.25
     }
 
     override fun play(item: EngineItem, startAtSeconds: Float, autoPlay: Boolean) {
@@ -231,7 +250,10 @@ private class AvAudioEngine : AudioEngine {
             else -> null
         }
         val status = player.timeControlStatus
-        val duration = item?.duration?.let { CMTimeGetSeconds(it) }?.takeIf { it.isFinite() && it > 0 }?.toFloat()
+        // The file's own length, or where we end it if that's sooner (see makeItem).
+        val fileLength = item?.duration?.let { CMTimeGetSeconds(it) }?.takeIf { it.isFinite() && it > 0 }
+        val endAt = item?.forwardPlaybackEndTime?.let { CMTimeGetSeconds(it) }?.takeIf { it.isFinite() && it > 0 }
+        val duration = (if (fileLength != null && endAt != null) min(fileLength, endAt) else fileLength)?.toFloat()
         val position = CMTimeGetSeconds(player.currentTime()).takeIf { it.isFinite() }?.toFloat() ?: 0f
         return EngineState(
             currentId = id,
